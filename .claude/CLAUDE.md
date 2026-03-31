@@ -10,7 +10,7 @@ Project Calico is a large monorepo providing container networking and security f
 **Build system:** Make + Docker-based reproducible builds
 **CI/CD:** Semaphore CI (configuration in `.semaphore/`)
 **Default branch:** `master` (not `main`)
-**Separate docs repo**  https://github.com/tigera/docs/
+**Separate docs repo:** https://github.com/tigera/docs/
 
 ## Gotchas
 
@@ -23,6 +23,13 @@ Project Calico is a large monorepo providing container networking and security f
 ## Essential Build Commands
 
 **Prerequisites:** Docker, Make, Git, Linux environment (Ubuntu 24.04+ recommended)
+
+**Toolchain versions** (pinned in `metadata.mk`):
+- Go: `1.26.1-llvm20.1.8-k8s1.35.3`
+- Rust: `1.93.1`
+- Kubernetes (tests): `v1.35.2`
+- LibBPF: `v1.6.2`, BPFTool: `v7.5.0`
+- Kind: `v0.31.0`, Helm: `v3.11.3`
 
 ### Building Components
 
@@ -69,6 +76,7 @@ make -C felix fv GINKGO_FOCUS="TestName" GINKGO_ARGS="-ginkgo.v"
 make -C felix fv-bpf GINKGO_FOCUS="TestName" GINKGO_ARGS="-ginkgo.v"
 
 # Felix FV in nftables mode
+make -C felix fv-nft GINKGO_FOCUS="TestName"
 make -C felix fv GINKGO_ARGS="-ginkgo.v" FELIX_FV_NFTABLES=Enabled
 ```
 
@@ -81,6 +89,7 @@ make -C felix fv GINKGO_ARGS="-ginkgo.v" FELIX_FV_NFTABLES=Enabled
 - Useful flags: `-ginkgo.dryRun` (list tests), `-ginkgo.v` (verbose), `FV_FELIX_LOG_LEVEL=debug`
 - **Prefer vanilla `go test` for new packages.** Only use Ginkgo if established pattern exists.
 - Felix "brain" is the calculation graph in `felix/calc/` — changes require calc graph "FV" tests (`felix/calc/calc_graph_fv_test.go`)
+- See `felix/CLAUDE.md` for a detailed Felix developer guide including BPF dataplane internals
 
 ### Validation and Formatting
 
@@ -152,8 +161,8 @@ eBPF files in `felix/bpf-gpl/` require dual Apache/GPL headers with SPDX identif
 
 ### File layout
 
-- Place utility methods/functions after (but close to) the methods/functions 
-  that use them, generally want the context that a function is called in to 
+- Place utility methods/functions after (but close to) the methods/functions
+  that use them, generally want the context that a function is called in to
   appear before the detail of the function body.
 - For files that contain "object" structs:
   - Small typedefs/enums/constants.
@@ -186,7 +195,7 @@ apiserver/        - Kubernetes API aggregation layer
 
 Additional components:
 ```
-goldmane/             - Log aggregation and flow log storage
+goldmane/             - Flow aggregation and log storage (gRPC service, serves Whisker UI)
 guardian/             - Secure tunnel proxy for management cluster connections
 pod2daemon/           - Flex volume driver for injecting credentials into pods
 key-cert-provisioner/ - TLS certificate provisioner for Calico components
@@ -206,6 +215,8 @@ lib/httpmachinery/    - Internal HTTP utility library (separate go.mod)
 - Processing policy and programming ACLs
 - Source: `felix/daemon/daemon.go`
 - **Calculation graph** (`felix/calc/`): DAG that processes datastore updates and calculates dataplane state. Changes here require calc graph FV tests.
+- **Data pipeline:** Datastore syncer → AsyncCalcGraph → CalcGraph → EventSequencer → InternalDataplane (managers) → dataplane operations
+- See `felix/CLAUDE.md` for full architectural detail
 
 **Typha** is a fan-out proxy that:
 - Sits between Felix instances and the datastore (etcd/K8s API)
@@ -217,12 +228,37 @@ lib/httpmachinery/    - Internal HTTP utility library (separate go.mod)
 - Handles CNI plugin installation
 - Source: `node/pkg/lifecycle/startup/startup.go`
 
+**Goldmane** is the flow aggregation service:
+- Receives per-node flow data from Felix via gRPC
+- Aggregates flows across nodes and time using a ring buffer of time-bucketed data (BucketRing)
+- Serves flow queries and live streams to the Whisker UI
+- See `goldmane/.claude/CLAUDE.md` for full architectural detail
+
+**Whisker** is the flow log observability UI:
+- TypeScript/React frontend in `whisker/`
+- Go backend in `whisker-backend/` that proxies queries to Goldmane
+- Visualizes flow data served by Goldmane's gRPC `Flows` and `Statistics` services
+
+### Flow Observability Pipeline
+
+```
+Felix (per-node) --gRPC--> Goldmane FlowCollector
+                                    |
+                             BucketRing (ring buffer, ~1hr history, 15s buckets)
+                                    |
+                    +---------------+------------------+
+                    |                                  |
+              gRPC Flows/Statistics              Emitter (optional)
+              queries (Whisker UI)            --> upstream HTTP endpoint
+```
+
 ### Go Module Structure
 
 - Root `go.mod` (`github.com/projectcalico/calico`) is the primary module for most components
 - `api/go.mod` (`github.com/projectcalico/api`) is separate (API exported as independent repo)
-- `lib/std/go.mod` and `lib/httpmachinery/go.mod` are internal libraries
+- `lib/std/go.mod` and `lib/httpmachinery/go.mod` are internal libraries with their own modules
 - When adding Go dependencies: `cd <component> && go mod tidy && cd .. && make check-go-mod`
+- When running tests for separate modules, `cd` into the module directory first
 
 ### Docker Build System
 
@@ -258,6 +294,27 @@ lib/httpmachinery/    - Internal HTTP utility library (separate go.mod)
 - Apache licensed BPF code: `felix/bpf-apache/`
 - Before building: `make -C felix clone-libbpf`
 - BPF tooling configured in `metadata.mk` (LIBBPF_VERSION, BPFTOOL_IMAGE)
+- After modifying BPF C code in `bpf-gpl/`, build all targets: `make -C felix build-bpf`
+- Verify kernel verifier acceptance: `make -C felix FOCUS="TestPrecompiledBinariesAreLoadable" ut-bpf`
+- BPF events use ring buffer maps (`BPF_MAP_TYPE_RINGBUF`, `felix/bpf/ringbuf/`); the ring buffer replaced the older perf event array (`BPF_MAP_TYPE_PERF_EVENT_ARRAY`) approach
+
+### BPF-Specific Tests
+
+```bash
+# BPF unit tests (runs BPF programs in a privileged container)
+make -C felix ut-bpf                         # All BPF unit tests
+make -C felix FOCUS="TestName" ut-bpf        # Specific test
+
+# BPF FV tests (full FV suite with BPF dataplane)
+make -C felix fv-bpf GINKGO_FOCUS="TestName"
+```
+
+BPF FV tests support a matrix parameter prefix for targeting specific configurations:
+```
+"ipv4 udp, ct=true, log=debug, tunnel=none, dsr=false"
+```
+
+Parameters: `ipv4`/`ipv6`, `tcp`/`udp`/`udp-unconnected`, `ct=true/false`, `log=debug/off`, `tunnel=none/ipip/vxlan/wireguard`, `dsr=true/false`.
 
 ### Kind Cluster Development
 
@@ -297,6 +354,8 @@ Image loading is incremental — `kind-reload` and `kind-deploy` compare local D
 - `felix/dataplane/` - Dataplane implementations (eBPF, iptables, nftables)
 - `node/pkg/lifecycle/startup/startup.go` - Node initialization
 - `calicoctl/calicoctl/calicoctl.go` - CLI entry point
+- `goldmane/cmd/` - Goldmane main entrypoint
+- `whisker/` - Flow log UI (TypeScript/React)
 
 **Kind Cluster Infrastructure:**
 - `hack/test/kind/` - Kind cluster scripts (creation, image loading, deployment, teardown)
@@ -304,9 +363,14 @@ Image loading is incremental — `kind-reload` and `kind-deploy` compare local D
 
 **Testing:**
 - `felix/fv/` - Felix functional verification tests (Ginkgo v2-based)
+- `goldmane/fv/` - Goldmane functional verification tests (vanilla `go test`)
 - Component unit tests co-located with source code
 - Felix FV supports batching: `FV_NUM_BATCHES` / `FV_BATCHES_TO_RUN` to split across CI jobs
 - Race detector enabled by default on amd64/arm64 (`FV_RACE_DETECTOR_ENABLED`)
+
+**Component-specific CLAUDE.md guides:**
+- `felix/CLAUDE.md` - Felix architecture, BPF dataplane, test patterns, dataplane managers
+- `goldmane/.claude/CLAUDE.md` - Goldmane architecture, gRPC services, debugging on cluster
 
 ## PR Requirements
 
@@ -314,9 +378,16 @@ Image loading is incremental — `kind-reload` and `kind-deploy` compare local D
 
 Every PR needs one docs label (`docs-pr-required`, `docs-completed`, or `docs-not-required`) and one release note label (`release-note-required` or `release-note-not-required`). Optional: `cherry-pick-candidate` (bug fix backports), `needs-operator-pr` (requires operator change).
 
+**Code owners:**
+- Default reviewers: `@projectcalico/core-maintainers`
+- Ingress/Envoy: `@projectcalico/ingress-maintainers`
+- E2E: `@projectcalico/e2e-maintainers`
+
 ## Additional Resources
 
 - **Developer Guide:** `DEVELOPER_GUIDE.md`
 - **Contributing Guide:** `CONTRIBUTING.md`
 - **User Documentation:** https://docs.tigera.io/calico/latest/about
-- **Hack docs:** `hack/docs/`
+- **Hack docs:** `hack/docs/` (including `hack/docs/adding-an-api.md` for API resource design)
+- **Felix guide:** `felix/CLAUDE.md`
+- **Goldmane guide:** `goldmane/.claude/CLAUDE.md`
